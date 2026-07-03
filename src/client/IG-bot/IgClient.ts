@@ -1622,6 +1622,11 @@ export class IgClient {
         const maxTargets = getNumberEnv("IG_GROWTH_MAX_TARGETS", 20);
         const likesPerUser = getNumberEnv("IG_GROWTH_LIKES_PER_USER", 2);
         const commentsPerUser = getNumberEnv("IG_GROWTH_COMMENTS_PER_USER", 0);
+        // Hard cap on AI comments across the WHOLE run (shared with the feed run's
+        // IG_MAX_COMMENTS_PER_RUN). Without this, commentsPerUser would multiply by
+        // the target count. Likes are unaffected — only commenting is throttled.
+        const maxCommentsPerRun = profile.maxCommentsPerRun;
+        let commentsThisRun = 0;
         const userDelayMin = getNumberEnv("IG_GROWTH_USER_DELAY_MIN_MS", 45000);
         const userDelayMax = getNumberEnv("IG_GROWTH_USER_DELAY_MAX_MS", 90000);
 
@@ -1682,11 +1687,16 @@ export class IgClient {
                 break;
             }
             try {
-                const res = await this.interactWithUserPosts(target, likesPerUser, commentsPerUser, profile.commentMaxWords);
+                // Never exceed the per-run comment cap: shrink this target's comment
+                // budget to what's left for the run (0 once the cap is reached, so
+                // remaining targets are like-only).
+                const commentBudget = Math.max(0, Math.min(commentsPerUser, maxCommentsPerRun - commentsThisRun));
+                const res = await this.interactWithUserPosts(target, likesPerUser, commentBudget, profile.commentMaxWords);
                 summary.engagedUsers++;
                 if (res) {
                     summary.likes += res.likes || 0;
                     summary.comments += res.comments || 0;
+                    commentsThisRun += res.comments || 0;
                     summary.commentLikes += (res as any).commentLikes || 0;
                     summary.errors += res.errors || 0;
                     // interactWithUserPosts doesn't touch the daily counter itself;
