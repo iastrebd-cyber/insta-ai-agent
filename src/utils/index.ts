@@ -328,6 +328,51 @@ export const addRepliedComments = async (keys: string[]): Promise<void> => {
   }
 };
 
+// ---------------------- Growth-engine commented-post memory ----------------------
+// Remembers which posts (by permalink) the growth engine has already left an
+// AI comment on, so re-visiting the same target's post in a later run never
+// comments on it twice.
+export const getGrowthCommentedPosts = async (): Promise<Set<string>> => {
+  const dataPath = path.join(__dirname, "../data/igGrowthCommentedPosts.json");
+  try {
+    await fs.access(dataPath);
+    const data = await fs.readFile(dataPath, "utf-8");
+    const json = JSON.parse(data);
+    const keys: string[] = Array.isArray(json) ? json.map((e: any) => (typeof e === "string" ? e : e.key)) : [];
+    return new Set(keys.filter(Boolean));
+  } catch {
+    return new Set();
+  }
+};
+
+export const addGrowthCommentedPosts = async (keys: string[]): Promise<void> => {
+  if (!keys.length) return;
+  const dataPath = path.join(__dirname, "../data/igGrowthCommentedPosts.json");
+  const dataDir = path.dirname(dataPath);
+  let existing: any[] = [];
+  try {
+    const data = await fs.readFile(dataPath, "utf-8");
+    const parsed = JSON.parse(data);
+    if (Array.isArray(parsed)) existing = parsed;
+  } catch {
+    existing = [];
+  }
+  const now = Date.now();
+  const seen = new Set(existing.map((e: any) => (typeof e === "string" ? e : e.key)));
+  for (const k of keys) {
+    if (!seen.has(k)) existing.push({ key: k, at: now });
+  }
+  // Keep the file bounded: drop entries older than 60 days.
+  const cutoff = now - 60 * 24 * 60 * 60 * 1000;
+  existing = existing.filter((e: any) => typeof e === "string" || !e.at || e.at >= cutoff);
+  try {
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(dataPath, JSON.stringify(existing, null, 2));
+  } catch (error) {
+    logger.error("Error writing igGrowthCommentedPosts:", error);
+  }
+};
+
 // ---------------------- Welcome-DM follower tracking ----------------------
 // Baseline snapshot of followers we've already accounted for (to detect NEW
 // ones) and the set we've already welcomed (never DM the same person twice).

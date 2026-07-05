@@ -6,7 +6,7 @@ import UserAgent from "user-agents";
 import { Server } from "proxy-chain";
 import { IGpassword, IGusername } from "../../secret";
 import logger from "../../config/logger";
-import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers } from "../../utils";
+import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getGrowthCommentedPosts, addGrowthCommentedPosts, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers } from "../../utils";
 import { getIgProfile } from "../../config/igProfile";
 import { getNumberEnv, getBoolEnv } from "../../utils/env";
 import path from "path";
@@ -1202,6 +1202,11 @@ export class IgClient {
         // from liking the post itself). Off by default; the growth runner turns
         // it on. Arabic/CJK comments are skipped via isSupportedCommentLanguage.
         const likeOneComment = getBoolEnv("IG_GROWTH_LIKE_COMMENT", false);
+        // Never like/comment our own comments, and never comment on a post we've
+        // already left an AI comment on before (persisted across runs).
+        const ownUsername = (this.username || '').replace(/^@/, '').toLowerCase();
+        const commentedPosts = await getGrowthCommentedPosts();
+        const newlyCommentedPosts: string[] = [];
 
         logger.info(`Visiting profile @${targetUsername} (target: ${maxLikes} likes, ${maxComments} comment(s))`);
         await page.goto(`https://www.instagram.com/${targetUsername}/`, { waitUntil: "networkidle2" });
@@ -1244,6 +1249,9 @@ export class IgClient {
                 await page.goto(`https://www.instagram.com${link}`, { waitUntil: "networkidle2" });
                 await delay(1500);
                 summary.postsVisited++;
+                // Persisted dedup; DOM evidence (our own comment still visible on
+                // the post) can additionally flip this to true further below.
+                let alreadyCommentedHere = commentedPosts.has(link);
 
                 // Like: find the action bar (section containing both Like and Comment) and click Like.
                 if (likesLeft > 0) {
@@ -1290,12 +1298,34 @@ export class IgClient {
                             await delay(1000);
                         }
                         // Tag each comment's own Like heart (excluding the post's
-                        // action-bar heart, which lives inside a <section>).
+                        // action-bar heart). IG wraps large swaths of the page in
+                        // <section> tags (not just the action bar) — the outermost
+                        // <section> containing both a Like/Unlike AND Comment icon
+                        // turned out to be a big wrapper around the ENTIRE post
+                        // including all comments, so excluding it excluded every
+                        // comment heart too (verified: 16 hearts in, 0 out). The
+                        // Share icon only ever appears once, in the action bar
+                        // itself, so anchor off it: walk a few ancestors up from
+                        // Share until we find the tight action-bar row (the first
+                        // ancestor that also contains a Like/Unlike + Comment icon)
+                        // and exclude only hearts inside that specific row.
                         const cComments: Array<{ index: number; author: string; text: string; already: boolean }> =
                             await page.evaluate((owner) => {
                                 const out: Array<{ index: number; author: string; text: string; already: boolean }> = [];
+                                const shareIcon = document.querySelector('svg[aria-label="Share"]');
+                                let actionBarContainer: Element | null = null;
+                                if (shareIcon) {
+                                    let el: Element | null = shareIcon.closest('div[role="button"], button, a') || shareIcon.parentElement;
+                                    for (let up = 0; up < 6 && el; up++) {
+                                        if (el.querySelector('svg[aria-label="Like"], svg[aria-label="Unlike"]') && el.querySelector('svg[aria-label="Comment"]')) {
+                                            actionBarContainer = el;
+                                            break;
+                                        }
+                                        el = el.parentElement;
+                                    }
+                                }
                                 const hearts = Array.from(document.querySelectorAll('svg[aria-label="Like"], svg[aria-label="Unlike"]'))
-                                    .filter((s) => !s.closest('section'));
+                                    .filter((s) => !actionBarContainer || !actionBarContainer.contains(s));
                                 let idx = 0;
                                 for (const h of hearts) {
                                     const btn = h.closest('div[role="button"], button, a') as HTMLElement | null;
@@ -1323,8 +1353,14 @@ export class IgClient {
                                 }
                                 return out;
                             }, targetUsername);
+                        // A comment authored by us (a prior visit's AI comment) means
+                        // we've already engaged this post — never like our own
+                        // comment, and remember not to comment here again.
+                        if (cComments.some((c) => c.author.toLowerCase() === ownUsername)) {
+                            alreadyCommentedHere = true;
+                        }
                         const pick = cComments.find(
-                            (c) => !c.already && !looksLikeSpamComment(c.author, c.text) && isSupportedCommentLanguage(c.text)
+                            (c) => c.author.toLowerCase() !== ownUsername && !c.already && !looksLikeSpamComment(c.author, c.text) && isSupportedCommentLanguage(c.text)
                         );
                         if (pick) {
                             const liked = await page.evaluate((index) => {
@@ -1346,8 +1382,12 @@ export class IgClient {
                     }
                 }
 
-                // Comment: only while we still have comment budget.
-                if (commentsLeft > 0) {
+                // Comment: only while we still have comment budget, and never twice
+                // on the same post (persisted store + DOM evidence of our own prior
+                // comment on this exact post).
+                if (commentsLeft > 0 && alreadyCommentedHere) {
+                    logger.info(`Already commented on ${link} before — skipping to avoid a duplicate comment.`);
+                } else if (commentsLeft > 0) {
                     const caption: string = await page.evaluate(() => {
                         const h1 = document.querySelector('h1');
                         if (h1 && (h1 as HTMLElement).innerText) return (h1 as HTMLElement).innerText;
@@ -1408,6 +1448,7 @@ export class IgClient {
                             if (confirmed) {
                                 summary.comments++;
                                 commentsLeft--;
+                                newlyCommentedPosts.push(link);
                                 logger.info(`Commented on ${link}: "${comment}"`);
                                 await delay(2500);
                             }
@@ -1436,6 +1477,7 @@ export class IgClient {
             }
         }
 
+        await addGrowthCommentedPosts(newlyCommentedPosts);
         const finishedAt = new Date();
         summary.finishedAt = finishedAt.toISOString();
         summary.durationMs = finishedAt.getTime() - startedAt.getTime();
