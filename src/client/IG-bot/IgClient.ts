@@ -6,7 +6,7 @@ import UserAgent from "user-agents";
 import { Server } from "proxy-chain";
 import { IGpassword, IGusername } from "../../secret";
 import logger from "../../config/logger";
-import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getGrowthCommentedPosts, addGrowthCommentedPosts, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers } from "../../utils";
+import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getGrowthCommentedPosts, addGrowthCommentedPosts, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers, getGrowthEngagedUsers, addGrowthEngagedUsers, getFollowerCountBaseline, saveFollowerCountBaseline } from "../../utils";
 import { getIgProfile } from "../../config/igProfile";
 import { getNumberEnv, getBoolEnv } from "../../utils/env";
 import path from "path";
@@ -1562,6 +1562,33 @@ export class IgClient {
         }
     }
 
+    // Cheap follower-count snapshot for reporting (NOT a username list — no
+    // modal, no scrolling). Reads the "N Followers, N Following, N Posts - ..."
+    // string Instagram puts in the profile page's og:description meta tag.
+    async getOwnFollowerCount(username: string): Promise<number | null> {
+        if (!this.page) return null;
+        const page = this.page;
+        const owner = username.toLowerCase().replace(/^@/, '');
+        try {
+            await page.goto(`https://www.instagram.com/${owner}/`, { waitUntil: "networkidle2" });
+            await this.dismissCookieConsent();
+            await delay(1500);
+            const desc: string = await page.evaluate(() => {
+                const meta = document.querySelector('meta[property="og:description"]');
+                return meta ? (meta.getAttribute('content') || '') : '';
+            });
+            const m = desc.match(/^([\d.,]+)\s*([KMkm]?)\s*Followers/);
+            if (!m) return null;
+            let num = parseFloat(m[1].replace(/,/g, ''));
+            if (/k/i.test(m[2])) num *= 1_000;
+            if (/m/i.test(m[2])) num *= 1_000_000;
+            return Math.round(num);
+        } catch (error) {
+            logger.warn(`Could not read own follower count for @${owner}: ${error}`);
+            return null;
+        }
+    }
+
     // ===== Audience-growth engine =========================================
     // Collect usernames that ENGAGE with a seed account's content (commenters +
     // @mentioned users on its recent posts). These are the warmest, most active
@@ -1689,19 +1716,23 @@ export class IgClient {
                 } catch { logger.warn(`Follower scrape failed for @${seed}.`); }
             }
         }
-        // Drop ourselves and the seed accounts; shuffle so we don't always hit the
-        // same first names; cap to the per-run target budget.
+        // Drop ourselves, the seed accounts, and anyone already engaged within the
+        // revisit window (persisted across runs so we don't hit the same people
+        // every time); shuffle so we don't always hit the same first names; cap
+        // to the per-run target budget.
         const self = (this.username || '').toLowerCase();
         const seedSet = new Set(seeds.map((s) => s.toLowerCase()));
+        const revisitDays = getNumberEnv("IG_GROWTH_REVISIT_DAYS", 30);
+        const alreadyEngaged = await getGrowthEngagedUsers(revisitDays);
         let targets = Array.from(candidates).filter(
-            (u) => u && u.toLowerCase() !== self && !seedSet.has(u.toLowerCase())
+            (u) => u && u.toLowerCase() !== self && !seedSet.has(u.toLowerCase()) && !alreadyEngaged.has(u.toLowerCase())
         );
         for (let i = targets.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [targets[i], targets[j]] = [targets[j], targets[i]];
         }
         targets = targets.slice(0, maxTargets);
-        logger.info(`Growth: ${candidates.size} candidates from ${seeds.length} seed(s) → engaging ${targets.length} (source=${source}).`);
+        logger.info(`Growth: ${candidates.size} candidates from ${seeds.length} seed(s), ${alreadyEngaged.size} already engaged (skipped) → engaging ${targets.length} (source=${source}).`);
 
         // 2) Engage each target's posts.
         const startedAt = new Date();
@@ -1717,6 +1748,8 @@ export class IgClient {
             comments: 0,
             commentLikes: 0,
             errors: 0,
+            followerCount: null as number | null,
+            newFollowers: null as number | null,
         };
         for (const target of targets) {
             if (typeof getShouldExitInteractions === 'function' && getShouldExitInteractions()) {
@@ -1735,6 +1768,7 @@ export class IgClient {
                 const commentBudget = Math.max(0, Math.min(commentsPerUser, maxCommentsPerRun - commentsThisRun));
                 const res = await this.interactWithUserPosts(target, likesPerUser, commentBudget, profile.commentMaxWords);
                 summary.engagedUsers++;
+                await addGrowthEngagedUsers([target.toLowerCase()]);
                 if (res) {
                     summary.likes += res.likes || 0;
                     summary.comments += res.comments || 0;
@@ -1757,6 +1791,23 @@ export class IgClient {
             logger.info(`Waiting ${Math.round(wait / 1000)}s before next target...`);
             await delay(wait);
         }
+
+        // Cheap follower-count snapshot for the report — not an engagement
+        // action, so it doesn't touch the daily action counter. A scrape
+        // failure must never fail the whole run.
+        try {
+            const uname = (this.username || '').replace(/^@/, '');
+            if (uname) {
+                const count = await this.getOwnFollowerCount(uname);
+                if (count != null) {
+                    const prev = await getFollowerCountBaseline();
+                    summary.followerCount = count;
+                    summary.newFollowers = prev.count != null ? count - prev.count : null;
+                    await saveFollowerCountBaseline(count);
+                }
+            }
+        } catch { logger.warn("Could not update follower-count baseline."); }
+
         const finishedAt = new Date();
         summary.finishedAt = finishedAt.toISOString();
         summary.durationMs = finishedAt.getTime() - startedAt.getTime();

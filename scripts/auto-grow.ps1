@@ -60,8 +60,8 @@ $counterFile = Join-Path $root 'build\data\igActionData.json'
 if (Test-Path $counterFile) {
     try {
         $c = Get-Content $counterFile -Raw | ConvertFrom-Json
-        if ($c.date -eq $today -and [int]$c.count -ge 25) {
-            Skip "daily cap reached ($($c.count)/25)"
+        if ($c.date -eq $today -and [int]$c.count -ge 35) {
+            Skip "daily cap reached ($($c.count)/35)"
         }
     } catch {}
 }
@@ -88,8 +88,10 @@ try {
 
     $stamp = Get-Date -Format 'yyyy-MM-dd_HHmm'
     $log = Join-Path $logDir "grow-$stamp.log"
+    $env:IG_GROW_LOCK_MANAGED = '1'
     & "C:\Program Files\nodejs\node.exe" run-grow.js *> $log
     $exit = $LASTEXITCODE
+    Remove-Item Env:\IG_GROW_LOCK_MANAGED -ErrorAction SilentlyContinue
 
     # ---- Append the report ----
     $doneLine = (Select-String -Path $log -Pattern '\[GROW\] Done:' | Select-Object -Last 1).Line
@@ -99,11 +101,15 @@ try {
     $likes = (Select-String -Path $log -Pattern '\[info\]: Liked ').Count
     $counter = 'n/a'
     if (Test-Path $counterFile) { $counter = (Get-Content $counterFile -Raw) -replace '\s+', ' ' }
+    $followerCount = 'n/a'; $newFollowers = 'n/a'
+    if ($doneLine -match '"followerCount":(\d+)') { $followerCount = $matches[1] }
+    if ($doneLine -match '"newFollowers":(-?\d+)') { $newFollowers = $matches[1] }
 
     $report = @(
         "=== InstaAgent grow run $stamp (slot: $slot) ===",
         "exit=$exit  likes=$likes  actionBlocked=$blocked  dailyLimitHit=$limitHit",
         "daily counter: $counter",
+        "followers=$followerCount  newFollowers=$newFollowers",
         $doneLine,
         "log: $log",
         ''

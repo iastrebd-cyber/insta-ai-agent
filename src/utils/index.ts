@@ -397,6 +397,29 @@ export const saveKnownFollowers = async (users: string[]): Promise<void> => {
   }
 };
 
+// Latest follower-COUNT snapshot (a single number + timestamp, not a username
+// list) — used by the growth engine to report a per-run delta in reports.txt.
+export const getFollowerCountBaseline = async (): Promise<{ count: number | null; at: string | null }> => {
+  const dataPath = path.join(__dirname, "../data/igFollowerCount.json");
+  try {
+    const data = await fs.readFile(dataPath, "utf-8");
+    const json = JSON.parse(data);
+    return { count: typeof json.count === "number" ? json.count : null, at: json.at || null };
+  } catch {
+    return { count: null, at: null };
+  }
+};
+
+export const saveFollowerCountBaseline = async (count: number): Promise<void> => {
+  const dataPath = path.join(__dirname, "../data/igFollowerCount.json");
+  try {
+    await fs.mkdir(path.dirname(dataPath), { recursive: true });
+    await fs.writeFile(dataPath, JSON.stringify({ count, at: new Date().toISOString() }, null, 2));
+  } catch (error) {
+    logger.error("Error writing igFollowerCount:", error);
+  }
+};
+
 export const getWelcomedFollowers = async (): Promise<Set<string>> => {
   const dataPath = path.join(__dirname, "../data/igWelcomedFollowers.json");
   try {
@@ -427,6 +450,53 @@ export const addWelcomedFollowers = async (users: string[]): Promise<void> => {
     await fs.writeFile(dataPath, JSON.stringify(existing, null, 2));
   } catch (error) {
     logger.error("Error writing igWelcomedFollowers:", error);
+  }
+};
+
+// ---------------------- Growth-engine engaged-user memory ----------------------
+// Remembers which users the growth engine has already visited/engaged, so
+// re-runs pick fresh targets instead of hitting the same people every time.
+// Entries expire after `withinDays` (default 30, tunable via
+// IG_GROWTH_REVISIT_DAYS) so a target can be revisited once enough time has
+// passed; a 180-day hard bound keeps the file from growing forever.
+export const getGrowthEngagedUsers = async (withinDays = 30): Promise<Set<string>> => {
+  const dataPath = path.join(__dirname, "../data/igGrowthEngagedUsers.json");
+  try {
+    const data = await fs.readFile(dataPath, "utf-8");
+    const parsed = JSON.parse(data);
+    const entries: any[] = Array.isArray(parsed) ? parsed : [];
+    const cutoff = Date.now() - withinDays * 24 * 60 * 60 * 1000;
+    return new Set(
+      entries
+        .filter((e: any) => typeof e === "string" || !e.at || e.at >= cutoff)
+        .map((e: any) => (typeof e === "string" ? e : e.key))
+        .filter(Boolean)
+    );
+  } catch {
+    return new Set();
+  }
+};
+
+export const addGrowthEngagedUsers = async (users: string[]): Promise<void> => {
+  if (!users.length) return;
+  const dataPath = path.join(__dirname, "../data/igGrowthEngagedUsers.json");
+  let existing: any[] = [];
+  try {
+    const parsed = JSON.parse(await fs.readFile(dataPath, "utf-8"));
+    if (Array.isArray(parsed)) existing = parsed;
+  } catch {
+    existing = [];
+  }
+  const now = Date.now();
+  const seen = new Set(existing.map((e: any) => (typeof e === "string" ? e : e.key)));
+  for (const u of users) if (!seen.has(u)) existing.push({ key: u, at: now });
+  const cutoff = now - 180 * 24 * 60 * 60 * 1000;
+  existing = existing.filter((e: any) => typeof e === "string" || !e.at || e.at >= cutoff);
+  try {
+    await fs.mkdir(path.dirname(dataPath), { recursive: true });
+    await fs.writeFile(dataPath, JSON.stringify(existing, null, 2));
+  } catch (error) {
+    logger.error("Error writing igGrowthEngagedUsers:", error);
   }
 };
 
