@@ -153,3 +153,6 @@ diag4.js
 run-1h.js
 run-session.js
 cookies/raw-export.json
+
+# Contains real passwords/API keys/cookies for cross-machine migration — never commit
+MIGRATION_TO_MAC.md
