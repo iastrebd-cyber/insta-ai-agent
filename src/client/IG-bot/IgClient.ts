@@ -6,12 +6,12 @@ import UserAgent from "user-agents";
 import { Server } from "proxy-chain";
 import { IGpassword, IGusername } from "../../secret";
 import logger from "../../config/logger";
-import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers } from "../../utils";
+import { Instagram_cookiesExist, loadCookies, saveCookies, getIgDailyState, incrementIgDailyCount, getIgCooldown, setIgCooldown, getRepliedComments, addRepliedComments, getGrowthCommentedPosts, addGrowthCommentedPosts, getKnownFollowers, saveKnownFollowers, getWelcomedFollowers, addWelcomedFollowers, getGrowthEngagedUsers, addGrowthEngagedUsers, getFollowerCountBaseline, saveFollowerCountBaseline } from "../../utils";
 import { getIgProfile } from "../../config/igProfile";
 import { getNumberEnv, getBoolEnv } from "../../utils/env";
 import path from "path";
 import { setLastRunSummary } from "../../utils/igRunSummary";
-import { getCommentFilterConfig, shouldSkipComment, looksLikeSpamComment } from "../../utils/commentFilters";
+import { getCommentFilterConfig, shouldSkipComment, looksLikeSpamComment, isSupportedCommentLanguage } from "../../utils/commentFilters";
 import { runAgent } from "../../Agent";
 import { getInstagramCommentSchema } from "../../Agent/schema";
 import readline from "readline";
@@ -1194,9 +1194,19 @@ export class IgClient {
             postsVisited: 0,
             likes: 0,
             comments: 0,
+            commentLikes: 0,
             skippedSponsored: 0,
             errors: 0,
         };
+        // Optionally like one genuine RU/EN comment per visited post (separate
+        // from liking the post itself). Off by default; the growth runner turns
+        // it on. Arabic/CJK comments are skipped via isSupportedCommentLanguage.
+        const likeOneComment = getBoolEnv("IG_GROWTH_LIKE_COMMENT", false);
+        // Never like/comment our own comments, and never comment on a post we've
+        // already left an AI comment on before (persisted across runs).
+        const ownUsername = (this.username || '').replace(/^@/, '').toLowerCase();
+        const commentedPosts = await getGrowthCommentedPosts();
+        const newlyCommentedPosts: string[] = [];
 
         logger.info(`Visiting profile @${targetUsername} (target: ${maxLikes} likes, ${maxComments} comment(s))`);
         await page.goto(`https://www.instagram.com/${targetUsername}/`, { waitUntil: "networkidle2" });
@@ -1239,6 +1249,9 @@ export class IgClient {
                 await page.goto(`https://www.instagram.com${link}`, { waitUntil: "networkidle2" });
                 await delay(1500);
                 summary.postsVisited++;
+                // Persisted dedup; DOM evidence (our own comment still visible on
+                // the post) can additionally flip this to true further below.
+                let alreadyCommentedHere = commentedPosts.has(link);
 
                 // Like: find the action bar (section containing both Like and Comment) and click Like.
                 if (likesLeft > 0) {
@@ -1269,8 +1282,112 @@ export class IgClient {
                     await delay(1200);
                 }
 
-                // Comment: only while we still have comment budget.
-                if (commentsLeft > 0) {
+                // Like ONE genuine RU/EN comment on this post (separate action
+                // from the post like). Skips spam handles and Arabic/CJK text.
+                if (likeOneComment) {
+                    try {
+                        // Reveal a batch of comments if a "load more" control exists.
+                        for (let i = 0; i < 2; i++) {
+                            const more = await page.evaluate(() => {
+                                const btn = Array.from(document.querySelectorAll('button, div[role="button"]'))
+                                    .find((b) => b.querySelector('svg[aria-label="Load more comments"]')) as HTMLElement | undefined;
+                                if (btn) { btn.click(); return true; }
+                                return false;
+                            });
+                            if (!more) break;
+                            await delay(1000);
+                        }
+                        // Tag each comment's own Like heart (excluding the post's
+                        // action-bar heart). IG wraps large swaths of the page in
+                        // <section> tags (not just the action bar) — the outermost
+                        // <section> containing both a Like/Unlike AND Comment icon
+                        // turned out to be a big wrapper around the ENTIRE post
+                        // including all comments, so excluding it excluded every
+                        // comment heart too (verified: 16 hearts in, 0 out). The
+                        // Share icon only ever appears once, in the action bar
+                        // itself, so anchor off it: walk a few ancestors up from
+                        // Share until we find the tight action-bar row (the first
+                        // ancestor that also contains a Like/Unlike + Comment icon)
+                        // and exclude only hearts inside that specific row.
+                        const cComments: Array<{ index: number; author: string; text: string; already: boolean }> =
+                            await page.evaluate((owner) => {
+                                const out: Array<{ index: number; author: string; text: string; already: boolean }> = [];
+                                const shareIcon = document.querySelector('svg[aria-label="Share"]');
+                                let actionBarContainer: Element | null = null;
+                                if (shareIcon) {
+                                    let el: Element | null = shareIcon.closest('div[role="button"], button, a') || shareIcon.parentElement;
+                                    for (let up = 0; up < 6 && el; up++) {
+                                        if (el.querySelector('svg[aria-label="Like"], svg[aria-label="Unlike"]') && el.querySelector('svg[aria-label="Comment"]')) {
+                                            actionBarContainer = el;
+                                            break;
+                                        }
+                                        el = el.parentElement;
+                                    }
+                                }
+                                const hearts = Array.from(document.querySelectorAll('svg[aria-label="Like"], svg[aria-label="Unlike"]'))
+                                    .filter((s) => !actionBarContainer || !actionBarContainer.contains(s));
+                                let idx = 0;
+                                for (const h of hearts) {
+                                    const btn = h.closest('div[role="button"], button, a') as HTMLElement | null;
+                                    if (!btn) continue;
+                                    let block: Element | null = btn;
+                                    let author = '';
+                                    let text = '';
+                                    for (let up = 0; up < 8 && block; up++) {
+                                        block = block.parentElement;
+                                        if (!block) break;
+                                        const a = block.querySelector('a[href^="/"]');
+                                        if (a) {
+                                            const parts = (a.getAttribute('href') || '').split('/').filter(Boolean);
+                                            if (parts.length === 1) {
+                                                author = parts[0];
+                                                text = ((block as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!author || author === owner) continue;
+                                    btn.setAttribute('data-bot-clike', String(idx));
+                                    out.push({ index: idx, author, text: text.slice(0, 200), already: h.getAttribute('aria-label') === 'Unlike' });
+                                    idx++;
+                                }
+                                return out;
+                            }, targetUsername);
+                        // A comment authored by us (a prior visit's AI comment) means
+                        // we've already engaged this post — never like our own
+                        // comment, and remember not to comment here again.
+                        if (cComments.some((c) => c.author.toLowerCase() === ownUsername)) {
+                            alreadyCommentedHere = true;
+                        }
+                        const pick = cComments.find(
+                            (c) => c.author.toLowerCase() !== ownUsername && !c.already && !looksLikeSpamComment(c.author, c.text) && isSupportedCommentLanguage(c.text)
+                        );
+                        if (pick) {
+                            const liked = await page.evaluate((index) => {
+                                const btn = document.querySelector(`[data-bot-clike="${index}"]`) as HTMLElement | null;
+                                if (!btn) return false;
+                                btn.click();
+                                return true;
+                            }, pick.index);
+                            if (liked) {
+                                summary.commentLikes++;
+                                logger.info(`Liked comment by @${pick.author} on ${link}.`);
+                                await delay(1200);
+                            }
+                        } else {
+                            logger.info(`No RU/EN comment to like on ${link}.`);
+                        }
+                    } catch {
+                        logger.warn(`Comment-like step failed on ${link}.`);
+                    }
+                }
+
+                // Comment: only while we still have comment budget, and never twice
+                // on the same post (persisted store + DOM evidence of our own prior
+                // comment on this exact post).
+                if (commentsLeft > 0 && alreadyCommentedHere) {
+                    logger.info(`Already commented on ${link} before — skipping to avoid a duplicate comment.`);
+                } else if (commentsLeft > 0) {
                     const caption: string = await page.evaluate(() => {
                         const h1 = document.querySelector('h1');
                         if (h1 && (h1 as HTMLElement).innerText) return (h1 as HTMLElement).innerText;
@@ -1331,6 +1448,7 @@ export class IgClient {
                             if (confirmed) {
                                 summary.comments++;
                                 commentsLeft--;
+                                newlyCommentedPosts.push(link);
                                 logger.info(`Commented on ${link}: "${comment}"`);
                                 await delay(2500);
                             }
@@ -1359,6 +1477,7 @@ export class IgClient {
             }
         }
 
+        await addGrowthCommentedPosts(newlyCommentedPosts);
         const finishedAt = new Date();
         summary.finishedAt = finishedAt.toISOString();
         summary.durationMs = finishedAt.getTime() - startedAt.getTime();
@@ -1440,6 +1559,33 @@ export class IgClient {
         } catch (error) {
             console.error(`Error scraping followers for ${owner}:`, error);
             return [];
+        }
+    }
+
+    // Cheap follower-count snapshot for reporting (NOT a username list — no
+    // modal, no scrolling). Reads the "N Followers, N Following, N Posts - ..."
+    // string Instagram puts in the profile page's og:description meta tag.
+    async getOwnFollowerCount(username: string): Promise<number | null> {
+        if (!this.page) return null;
+        const page = this.page;
+        const owner = username.toLowerCase().replace(/^@/, '');
+        try {
+            await page.goto(`https://www.instagram.com/${owner}/`, { waitUntil: "networkidle2" });
+            await this.dismissCookieConsent();
+            await delay(1500);
+            const desc: string = await page.evaluate(() => {
+                const meta = document.querySelector('meta[property="og:description"]');
+                return meta ? (meta.getAttribute('content') || '') : '';
+            });
+            const m = desc.match(/^([\d.,]+)\s*([KMkm]?)\s*Followers/);
+            if (!m) return null;
+            let num = parseFloat(m[1].replace(/,/g, ''));
+            if (/k/i.test(m[2])) num *= 1_000;
+            if (/m/i.test(m[2])) num *= 1_000_000;
+            return Math.round(num);
+        } catch (error) {
+            logger.warn(`Could not read own follower count for @${owner}: ${error}`);
+            return null;
         }
     }
 
@@ -1545,6 +1691,11 @@ export class IgClient {
         const maxTargets = getNumberEnv("IG_GROWTH_MAX_TARGETS", 20);
         const likesPerUser = getNumberEnv("IG_GROWTH_LIKES_PER_USER", 2);
         const commentsPerUser = getNumberEnv("IG_GROWTH_COMMENTS_PER_USER", 0);
+        // Hard cap on AI comments across the WHOLE run (shared with the feed run's
+        // IG_MAX_COMMENTS_PER_RUN). Without this, commentsPerUser would multiply by
+        // the target count. Likes are unaffected — only commenting is throttled.
+        const maxCommentsPerRun = profile.maxCommentsPerRun;
+        let commentsThisRun = 0;
         const userDelayMin = getNumberEnv("IG_GROWTH_USER_DELAY_MIN_MS", 45000);
         const userDelayMax = getNumberEnv("IG_GROWTH_USER_DELAY_MAX_MS", 90000);
 
@@ -1565,19 +1716,23 @@ export class IgClient {
                 } catch { logger.warn(`Follower scrape failed for @${seed}.`); }
             }
         }
-        // Drop ourselves and the seed accounts; shuffle so we don't always hit the
-        // same first names; cap to the per-run target budget.
+        // Drop ourselves, the seed accounts, and anyone already engaged within the
+        // revisit window (persisted across runs so we don't hit the same people
+        // every time); shuffle so we don't always hit the same first names; cap
+        // to the per-run target budget.
         const self = (this.username || '').toLowerCase();
         const seedSet = new Set(seeds.map((s) => s.toLowerCase()));
+        const revisitDays = getNumberEnv("IG_GROWTH_REVISIT_DAYS", 30);
+        const alreadyEngaged = await getGrowthEngagedUsers(revisitDays);
         let targets = Array.from(candidates).filter(
-            (u) => u && u.toLowerCase() !== self && !seedSet.has(u.toLowerCase())
+            (u) => u && u.toLowerCase() !== self && !seedSet.has(u.toLowerCase()) && !alreadyEngaged.has(u.toLowerCase())
         );
         for (let i = targets.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
             [targets[i], targets[j]] = [targets[j], targets[i]];
         }
         targets = targets.slice(0, maxTargets);
-        logger.info(`Growth: ${candidates.size} candidates from ${seeds.length} seed(s) → engaging ${targets.length} (source=${source}).`);
+        logger.info(`Growth: ${candidates.size} candidates from ${seeds.length} seed(s), ${alreadyEngaged.size} already engaged (skipped) → engaging ${targets.length} (source=${source}).`);
 
         // 2) Engage each target's posts.
         const startedAt = new Date();
@@ -1591,7 +1746,10 @@ export class IgClient {
             engagedUsers: 0,
             likes: 0,
             comments: 0,
+            commentLikes: 0,
             errors: 0,
+            followerCount: null as number | null,
+            newFollowers: null as number | null,
         };
         for (const target of targets) {
             if (typeof getShouldExitInteractions === 'function' && getShouldExitInteractions()) {
@@ -1604,16 +1762,24 @@ export class IgClient {
                 break;
             }
             try {
-                const res = await this.interactWithUserPosts(target, likesPerUser, commentsPerUser, profile.commentMaxWords);
+                // Never exceed the per-run comment cap: shrink this target's comment
+                // budget to what's left for the run (0 once the cap is reached, so
+                // remaining targets are like-only).
+                const commentBudget = Math.max(0, Math.min(commentsPerUser, maxCommentsPerRun - commentsThisRun));
+                const res = await this.interactWithUserPosts(target, likesPerUser, commentBudget, profile.commentMaxWords);
                 summary.engagedUsers++;
+                await addGrowthEngagedUsers([target.toLowerCase()]);
                 if (res) {
                     summary.likes += res.likes || 0;
                     summary.comments += res.comments || 0;
+                    commentsThisRun += res.comments || 0;
+                    summary.commentLikes += (res as any).commentLikes || 0;
                     summary.errors += res.errors || 0;
                     // interactWithUserPosts doesn't touch the daily counter itself;
                     // advance the shared budget here so feed + growth runs share it.
+                    // Comment likes count as actions too.
                     if (profile.dailyMaxActions > 0) {
-                        await incrementIgDailyCount((res.likes || 0) + (res.comments || 0));
+                        await incrementIgDailyCount((res.likes || 0) + (res.comments || 0) + ((res as any).commentLikes || 0));
                     }
                 }
             } catch {
@@ -1625,6 +1791,23 @@ export class IgClient {
             logger.info(`Waiting ${Math.round(wait / 1000)}s before next target...`);
             await delay(wait);
         }
+
+        // Cheap follower-count snapshot for the report — not an engagement
+        // action, so it doesn't touch the daily action counter. A scrape
+        // failure must never fail the whole run.
+        try {
+            const uname = (this.username || '').replace(/^@/, '');
+            if (uname) {
+                const count = await this.getOwnFollowerCount(uname);
+                if (count != null) {
+                    const prev = await getFollowerCountBaseline();
+                    summary.followerCount = count;
+                    summary.newFollowers = prev.count != null ? count - prev.count : null;
+                    await saveFollowerCountBaseline(count);
+                }
+            }
+        } catch { logger.warn("Could not update follower-count baseline."); }
+
         const finishedAt = new Date();
         summary.finishedAt = finishedAt.toISOString();
         summary.durationMs = finishedAt.getTime() - startedAt.getTime();
@@ -1661,6 +1844,12 @@ export class IgClient {
         const wordCap = getNumberEnv("IG_REPLY_MAX_WORDS", 4);
         const delayMin = getNumberEnv("IG_REPLY_DELAY_MIN_MS", 8000);
         const delayMax = getNumberEnv("IG_REPLY_DELAY_MAX_MS", 20000);
+        // How to engage genuine commenters: 'like' (just like the comment — the
+        // softest, lowest-risk signal, no AI text), 'reply' (post a short AI
+        // thank-you, the original behaviour), or 'both'. Default 'like'.
+        const replyAction = (process.env.IG_REPLY_ACTION || 'like').toLowerCase();
+        const doLike = replyAction === 'like' || replyAction === 'both';
+        const doReply = replyAction === 'reply' || replyAction === 'both';
         // Dry-run: decide + generate replies but DON'T post them (validate the
         // spam filter and reply text safely, without touching the account).
         const dryRun = getBoolEnv("IG_REPLY_DRY_RUN", false);
@@ -1668,7 +1857,7 @@ export class IgClient {
         const newlyReplied: string[] = [];
 
         const startedAt = new Date();
-        const summary = { startedAt: startedAt.toISOString(), finishedAt: '', durationMs: 0, postsVisited: 0, repliesPosted: 0, skippedSpam: 0, errors: 0 };
+        const summary = { startedAt: startedAt.toISOString(), finishedAt: '', durationMs: 0, postsVisited: 0, repliesPosted: 0, commentsLiked: 0, skippedSpam: 0, skippedLang: 0, errors: 0 };
 
         await page.goto(`https://www.instagram.com/${username}/`, { waitUntil: "networkidle2" });
         await this.dismissCookieConsent();
@@ -1753,7 +1942,7 @@ export class IgClient {
                 }
                 let perPost = 0;
                 for (const c of comments) {
-                    if (summary.repliesPosted >= maxPerRun || perPost >= maxPerPost) break;
+                    if ((summary.repliesPosted + summary.commentsLiked) >= maxPerRun || perPost >= maxPerPost) break;
                     const key = `${shortcode}|${c.author}|${c.text.slice(0, 40).toLowerCase()}`;
                     if (replied.has(key)) continue;
                     // Never reply to spam/scam bots — engage genuine fans only.
@@ -1763,6 +1952,61 @@ export class IgClient {
                         newlyReplied.push(key); // remember so we don't re-evaluate it
                         continue;
                     }
+                    // Engage only RU/EN comments — skip Arabic/CJK (we don't like
+                    // content we can't read). Remember the key so we don't re-scan it.
+                    if (!isSupportedCommentLanguage(c.text)) {
+                        logger.info(`Skipping non-RU/EN comment from @${c.author}.`);
+                        summary.skippedLang++;
+                        newlyReplied.push(key);
+                        continue;
+                    }
+                    // Soft engagement (default): LIKE the genuine comment instead of
+                    // posting AI text. Heart lives in the comment row, not the post's
+                    // action-bar <section>, so exclude section hearts.
+                    if (doLike) {
+                        if (dryRun) {
+                            logger.info(`[DRY] Would like comment by @${c.author} on ${link}: "${c.text.slice(0, 80)}"`);
+                            summary.commentsLiked++;
+                            perPost++;
+                            if (!doReply) continue;
+                        } else {
+                            const likedC = await page.evaluate((index) => {
+                                let node: Element | null = document.querySelector(`[data-bot-reply="${index}"]`);
+                                if (!node) return 'notfound';
+                                for (let up = 0; up < 6 && node; up++) {
+                                    node = node.parentElement;
+                                    if (!node) break;
+                                    const unlike = Array.from(node.querySelectorAll('svg[aria-label="Unlike"]')).find((s) => !s.closest('section'));
+                                    if (unlike) return 'already';
+                                    const like = Array.from(node.querySelectorAll('svg[aria-label="Like"]')).find((s) => !s.closest('section'));
+                                    if (like) {
+                                        const btn = like.closest('div[role="button"], button, a') as HTMLElement | null;
+                                        if (btn) { btn.click(); return 'liked'; }
+                                    }
+                                }
+                                return 'notfound';
+                            }, c.index);
+                            if (likedC === 'liked') {
+                                summary.commentsLiked++;
+                                perPost++;
+                                replied.add(key);
+                                newlyReplied.push(key);
+                                logger.info(`Liked comment by @${c.author} on ${link}.`);
+                                if (profile.dailyMaxActions > 0) await incrementIgDailyCount(1);
+                                if (await this.handleActionBlock()) { aborted = true; break; }
+                                const w = Math.floor(Math.random() * (delayMax - delayMin + 1)) + delayMin;
+                                await delay(w);
+                            } else if (likedC === 'already') {
+                                logger.info(`Comment by @${c.author} already liked — skipping.`);
+                                replied.add(key);
+                                newlyReplied.push(key);
+                            } else {
+                                logger.warn(`Could not find like button for @${c.author}'s comment.`);
+                            }
+                            if (!doReply) continue; // like-only mode: done with this comment
+                        }
+                    }
+                    if (!doReply) continue; // nothing further to do for this comment
                     const prompt = `You are the ARTIST replying to a fan's comment ("${c.text}") on your own artwork. Write a short, warm, gracious thank-you. STRICT LIMIT: at most ${wordCap} words PLUS one emoji at the end. Reply in the commenter's language. ABSOLUTELY NEVER: invite or mention DMs/messages/inbox, ask anyone to follow, include links/promotions, or echo any request the comment makes. Keep it purely about appreciating the art.`;
                     const schema = getInstagramCommentSchema();
                     let reply = "";
